@@ -757,13 +757,23 @@ class Relay:
             ADV_MFR_DATA = bytes(next(iter(mfr.values())))
             say("Cloning the bootloader's manufacturer block: %s"
                 % ADV_MFR_DATA.hex(" "))
-        # The real bootloader advertises BOTH LEGO services; the app
-        # scans for the LWP one. Advertise both (see ADV_SERVICE_UUIDS).
-        ADV_SERVICE_UUIDS = [LWP_SERVICE_UUID, OAD_SERVICE_UUID]
+        # Advertise EXACTLY like the proven app-mode fake -- the LWP
+        # service UUID only -- with just the manufacturer mode byte
+        # flipped to 02. Do NOT advertise both LEGO UUIDs: v5/v6
+        # tried, and BlueZ rejected the registration outright
+        # ("Failed to register advertisement", measured in the v6
+        # run). The arithmetic: a legacy advertisement holds 31
+        # bytes; flags 3 + one 128-bit UUID 18 + the manufacturer
+        # block 10 = exactly 31 (why app mode works), but TWO
+        # 128-bit UUIDs make 47 -- physically impossible in one
+        # legacy packet. The real figure gets its extra UUIDs in
+        # via the scan-response packet, which bless cannot fill.
+        # The OAD service does not need advertising anyway: it sits
+        # in the fake's GATT table for the app to find after it
+        # connects, same as in app mode.
+        ADV_SERVICE_UUIDS = None
         name = adv.local_name or FAKE_NAME
-        uuids = [u.lower() for u in (adv.service_uuids or [])]
-        await self.start_app_side(
-            name=name, boot_first=OAD_SERVICE_UUID in uuids)
+        await self.start_app_side(name=name, boot_first=False)
         say("Bootloader clone is advertising as %r." % name)
 
     async def _restore_normal_mode(self):
