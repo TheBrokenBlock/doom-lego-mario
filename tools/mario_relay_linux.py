@@ -61,6 +61,19 @@ transfer itself flows through the tunnel, fully logged. When the
 bootloader link drops (update finished, figure rebooting), normal
 relay mode restores itself.
 
+v5 (same night): the v4 handoff WORKED -- the figure rebooted, the
+hunt found the bootloader (same name, address = the figure's real
+identity address, GATT = OAD + LWP + GAP/GATT, and a DIFFERENT
+manufacturer block: 00 43 02 ff ff 00 -- byte 3 is a mode byte,
+03 = app, 02 = bootloader), the relay connected, subscribed, and
+cloned it. But the app never connected to the clone. Difference that
+matters: the real bootloader advertises FOUR service UUIDs (LWP,
+GAP, GATT, OAD) while bless clones advertise exactly one -- and the
+clone led with the OAD UUID, while the app hunts for its LEGO
+service (LWP) the same way it did in app mode. v5 makes the
+bootloader clone advertise BOTH LEGO UUIDs (LWP + OAD), by seeding
+the advertisement's UUID list before BlueZ registers it.
+
 RUN ORDER:
   1. On the Linux machine, open a terminal in this folder.
   2. bash linux_setup.sh        (installs deps, sets adapter name)
@@ -101,6 +114,24 @@ MANUFACTURER_DATA = bytes([0x00, 0x43, 0x03, 0xFF, 0xFF, 0x00])
 # advertisement patch reads this at server-start time; the bootloader
 # handoff swaps it for the bootloader's own block and back.
 ADV_MFR_DATA = MANUFACTURER_DATA
+
+# Service UUIDs the fake should advertise, or None for bless's
+# default (the first registered service only). The bootloader clone
+# sets this to [LWP, OAD] because the real bootloader advertises
+# both and the app scans for the LWP one.
+ADV_SERVICE_UUIDS = None
+
+
+class _FixedUuids(list):
+    """A service-UUID list that ignores appends of UUIDs it already
+    holds. bless's application appends the first service's UUID to
+    the advertisement right before registering it; seeding the list
+    with the full set we want makes that append a no-op, so BlueZ
+    registers exactly our set."""
+
+    def append(self, item):
+        if item not in self:
+            super().append(item)
 
 CHANNELS = {
     LWP_CHAR_UUID: (LWP_SERVICE_UUID, "LWP3"),
@@ -152,6 +183,8 @@ def _patch_bless_advertisement():
         self._manufacturer_data = {
             MANUFACTURER_COMPANY_ID: Variant("ay", ADV_MFR_DATA),
         }
+        if ADV_SERVICE_UUIDS:
+            self._service_uuids = _FixedUuids(ADV_SERVICE_UUIDS)
 
     BlueZLEAdvertisement.__init__ = patched
     say("Advertisement patch applied (manufacturer data will be cloned).")
@@ -656,12 +689,15 @@ class Relay:
             % (", ".join(done) or "NONE"))
 
     async def _start_boot_fake(self, adv):
-        global ADV_MFR_DATA
+        global ADV_MFR_DATA, ADV_SERVICE_UUIDS
         mfr = adv.manufacturer_data or {}
         if mfr:
             ADV_MFR_DATA = bytes(next(iter(mfr.values())))
             say("Cloning the bootloader's manufacturer block: %s"
                 % ADV_MFR_DATA.hex(" "))
+        # The real bootloader advertises BOTH LEGO services; the app
+        # scans for the LWP one. Advertise both (see ADV_SERVICE_UUIDS).
+        ADV_SERVICE_UUIDS = [LWP_SERVICE_UUID, OAD_SERVICE_UUID]
         name = adv.local_name or FAKE_NAME
         uuids = [u.lower() for u in (adv.service_uuids or [])]
         await self.start_app_side(
@@ -669,7 +705,7 @@ class Relay:
         say("Bootloader clone is advertising as %r." % name)
 
     async def _restore_normal_mode(self):
-        global ADV_MFR_DATA
+        global ADV_MFR_DATA, ADV_SERVICE_UUIDS
         self.mode = "handoff"
         say("Restoring normal relay mode...")
         try:
@@ -685,6 +721,7 @@ class Relay:
             pass
         self.figure = None
         ADV_MFR_DATA = MANUFACTURER_DATA
+        ADV_SERVICE_UUIDS = None
         self._boot_requested = False
         self._handoff_started = False
         device = await find_figure(adapter=self.figure_adapter)
