@@ -74,6 +74,23 @@ service (LWP) the same way it did in app mode. v5 makes the
 bootloader clone advertise BOTH LEGO UUIDs (LWP + OAD), by seeding
 the advertisement's UUID list before BlueZ registers it.
 
+v6 (same night, Cayden's correction): the figure does NOT reboot
+mid-update -- watching a real direct update, it shows the update
+logo the whole time and reboots only at the very end. The v4
+evidence agrees: the "bootloader" has the SAME name and the FULL
+GATT table (LWP included) -- it is the same firmware switched into
+update mode in place (manufacturer mode byte 02), not a separate
+minimal bootloader. So releasing the FIGURE link was unnecessary
+and possibly harmful. What the app actually waits for (v3 measured:
+with both links held open, it sends nothing at all) is the end of
+ITS OWN connection, after which it goes looking for the boot-mode
+figure. v6's handoff therefore never touches the figure link: on
+the boot ack it only hangs up on the app, re-advertises the fake
+wearing the boot identity measured in the v4 hunt (name, mode byte
+02, both LEGO UUIDs), and the firmware transfer flows over the
+original, untouched figure connection. The v4 hunt-and-clone path
+remains as a fallback if the figure drops its link on its own.
+
 RUN ORDER:
   1. On the Linux machine, open a terminal in this folder.
   2. bash linux_setup.sh        (installs deps, sets adapter name)
@@ -93,6 +110,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 LWP_SERVICE_UUID = "00001623-1212-efde-1623-785feabcd123"
 LWP_CHAR_UUID = "00001624-1212-efde-1623-785feabcd123"
@@ -109,6 +127,9 @@ FAKE_NAME = "Mario QpES"   # the real figure's advertised name (measured)
 # empty, so the relay patches it in (see _patch_bless_advertisement).
 MANUFACTURER_COMPANY_ID = 0x0397          # LEGO System A/S
 MANUFACTURER_DATA = bytes([0x00, 0x43, 0x03, 0xFF, 0xFF, 0x00])
+# The same block as advertised in boot/update mode (measured in the
+# v4 hunt): byte 3 is a mode byte -- 03 = app mode, 02 = update mode.
+BOOT_MANUFACTURER_DATA = bytes([0x00, 0x43, 0x02, 0xFF, 0xFF, 0x00])
 
 # What the fake currently advertises as its manufacturer block. The
 # advertisement patch reads this at server-start time; the bootloader
@@ -548,10 +569,53 @@ class Relay:
     async def _boot_handoff(self):
         if self.mode != "app" or not self.running:
             return
-        self.mode = "handoff"
         say("=" * 60)
-        say("BOOT HANDOFF: releasing both links so the figure can "
-            "reboot into its bootloader...")
+        if self.figure is not None and self.figure.is_connected:
+            # v6 primary path (Cayden's correction): do NOT touch
+            # the figure link. The figure switches into update mode
+            # in place -- screen logo on, manufacturer mode byte
+            # flips to 02 -- and only reboots at the very end of
+            # the update. What the app waits for is the end of ITS
+            # OWN connection (v3 measured: with both links held
+            # open it sends nothing at all); then it goes looking
+            # for the boot-mode figure. So hang up on the app only,
+            # and come back wearing the boot identity measured in
+            # the v4 hunt. The transfer then flows over the
+            # original, untouched figure connection.
+            self.mode = "boot"
+            say("BOOT HANDOFF (app side only): the figure link "
+                "stays UP -- the figure is already in update "
+                "mode. Re-presenting the fake in its boot "
+                "identity...")
+            try:
+                if self.server is not None:
+                    await self.server.stop()
+            except Exception:
+                pass
+            self.server = None
+            boot_adv = SimpleNamespace(
+                local_name=FAKE_NAME,
+                manufacturer_data={
+                    MANUFACTURER_COMPANY_ID: BOOT_MANUFACTURER_DATA},
+                service_uuids=[LWP_SERVICE_UUID, OAD_SERVICE_UUID])
+            try:
+                await self._start_boot_fake(boot_adv)
+            except Exception as exc:
+                say("!! boot clone failed (%s) -- restoring "
+                    "normal mode." % exc)
+                await self._restore_normal_mode()
+                return
+            self._restore_started = False
+            say("*** BOOTLOADER TUNNEL LIVE ***")
+            say("The app should now reconnect and start sending "
+                "the firmware over the original figure link. "
+                "Every block is being logged.")
+            return
+        # Fallback (the v4 path): the figure link is already down,
+        # so hunt its boot-mode advertisement and clone it.
+        self.mode = "handoff"
+        say("BOOT HANDOFF: the figure link is down, hunting for "
+            "its boot-mode advertisement...")
         try:
             if self.figure is not None:
                 await self.figure.disconnect()
@@ -564,8 +628,6 @@ class Relay:
         except Exception:
             pass
         self.server = None
-        say("Both links released. The figure should now reboot "
-            "into boot mode.")
         await asyncio.sleep(2)
         if not self.running:
             return
