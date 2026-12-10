@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""
+mario_relay_linux.py -- BLE tunnel for the LEGO Mario figure (Linux).
+
+Same tunnel as mario_relay.py, but the fake figure is served by the
+Linux Bluetooth stack (BlueZ) through the 'bless' library -- bless's
+Linux backend is its native one, and BlueZ gives us what Windows
+would not:
+
+  * working LEGACY advertisements (what the phone app can hear),
+  * the adapter name set to the figure's real advertised name,
+  * the LEGO service UUID in the advertisement.
+
+A Linux machine with a Bluetooth radio (a Raspberry Pi is perfect;
+a PC booted from a live USB also works) connects to the real figure
+as a central (bleak), advertises and serves the fake figure (bless),
+forwards everything both ways, and logs every packet to a timestamped
+file -- including firmware-update blocks, carvable afterwards.
+
+RUN ORDER:
+  1. On the Linux machine, open a terminal in this folder.
+  2. bash linux_setup.sh        (installs deps, sets adapter name)
+  3. Phone app CLOSED, real figure ON near the computer.
+  4. sudo python3 mario_relay_linux.py     (wait for RELAY IS LIVE)
+  5. Open the LEGO app on the phone, connect, use/update.
+  6. ENTER stops the relay. Send the mario-relay-*.log back to Muse.
+
+FIRST RUN = CONNECT-ONLY TEST, same rule as always: no update through
+the tunnel until a plain app session passes cleanly.
+"""
+
+import asyncio
+import inspect
+import sys
+from datetime import datetime
+from pathlib import Path
+
+LWP_SERVICE_UUID = "00001623-1212-efde-1623-785feabcd123"
+LWP_CHAR_UUID = "00001624-1212-efde-1623-785feabcd123"
+OAD_SERVICE_UUID = "f000ffc0-0451-4000-b000-000000000000"
+OAD_FFC1 = "f000ffc1-0451-4000-b000-000000000000"
+OAD_FFC2 = "f000ffc2-0451-4000-b000-000000000000"
+OAD_FFC5 = "f000ffc5-0451-4000-b000-000000000000"
+FAKE_NAME = "Mario QpES"   # the real figure's advertised name (measured)
+
+# The real figure's manufacturer block (measured by adv_test mode 1).
+# This is how the app knows WHICH character it is looking at before it
+# connects (0x43 = Mario) -- and no fake we ever transmitted carried it
+# until now: bless creates the advertisement with ManufacturerData
+# empty, so the relay patches it in (see _patch_bless_advertisement).
+MANUFACTURER_COMPANY_ID = 0x0397          # LEGO System A/S
+MANUFACTURER_DATA = bytes([0x00, 0x43, 0x03, 0xFF, 0xFF, 0x00])
+
+CHANNELS = {
+    LWP_CHAR_UUID: (LWP_SERVICE_UUID, "LWP3"),
+    OAD_FFC1: (OAD_SERVICE_UUID, "OAD-ffc1"),
+    OAD_FFC2: (OAD_SERVICE_UUID, "OAD-ffc2"),
+    OAD_FFC5: (OAD_SERVICE_UUID, "OAD-ffc5"),
+}
+
+LOG = None
+
+
+def stamp():
+    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def say(text=""):
+    print(text, flush=True)
+    if LOG is not None:
+        LOG.write(text + "\n")
+        LOG.flush()
+
+
+def log_packet(direction, label, uuid, data):
+    say("[%s] %s %-8s %s  %s"
+        % (stamp(), direction, label, uuid.split("-")[0], bytes(data).hex(" ")))
+
+
+def _patch_bless_advertisement():
+    """Put LEGO's manufacturer block into bless's BlueZ advertisement.
+
+    bless ships the advertisement with ManufacturerData empty and
+    offers no switch for it. The LEGO app identifies which character
+    it is looking at from those bytes (company 0x0397, system type
+    0x43 = Mario), so a fake without them is invisible to it. Patch
+    the class before the server creates its advertisement.
+    """
+    try:
+        from dbus_next import Variant
+        from bless.backends.bluezdbus.dbus.advertisement import (
+            BlueZLEAdvertisement)
+    except Exception as exc:
+        say("!! manufacturer-data patch unavailable: %s" % exc)
+        return
+    orig_init = BlueZLEAdvertisement.__init__
+
+    def patched(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._manufacturer_data = {
+            MANUFACTURER_COMPANY_ID: Variant("ay", MANUFACTURER_DATA),
+        }
+
+    BlueZLEAdvertisement.__init__ = patched
+    say("Advertisement patch applied (manufacturer data will be cloned).")
+
+
+async def find_figure(seconds=15.0):
+    from bleak import BleakScanner
+    say("Scanning for the real figure (%ds)..." % seconds)
+    found = {}
+
+    def cb(device, adv):
+        uuids = [u.lower() for u in (adv.service_uuids or [])]
+        name = (adv.local_name or device.name or "")
+        if LWP_SERVICE_UUID in uuids or "mario" in name.lower():
+            found[device.address] = (device, adv)
+
+    scanner = BleakScanner(detection_callback=cb)
+    await scanner.start()
+    await asyncio.sleep(seconds)
+    await scanner.stop()
+    if not found:
+        return None
+    best = max(found.values(), key=lambda da: da[1].rssi or -999)
+    return best[0]
+
+
+class Relay:
+    def __init__(self, loop):
+        self.loop = loop
+        self.figure = None
+        self.server = None
+
+    # figure -> app
+    def figure_notification(self, char_uuid):
+        def handler(_sender, data):
+            log_packet("FIG->APP", CHANNELS[char_uuid][1], char_uuid, data)
+            if self.server is None:
+                return
+            try:
+                ch = self.server.get_characteristic(char_uuid)
+                if ch is not None:
+                    ch.value = bytearray(data)
+                    res = self.server.update_value(CHANNELS[char_uuid][0],
+                                                   char_uuid)
+                    if inspect.isawaitable(res):
+                        self.loop.call_soon_threadsafe(
+                            asyncio.ensure_future, res)
+            except Exception as exc:
+                say("   !! forward to app failed (%s)" % exc)
+        return handler
+
+    # app -> figure
+    def app_write(self, characteristic, value, **_kwargs):
+        char_uuid = str(characteristic.uuid).lower()
+        label = CHANNELS.get(char_uuid, (None, "?"))[1]
+        log_packet("APP->FIG", label, char_uuid, value)
+        if self.figure is None:
+            say("   !! no figure connected -- write dropped")
+            return
+        coro = self.figure.write_gatt_char(char_uuid, bytes(value),
+                                           response=False)
+        self.loop.call_soon_threadsafe(asyncio.ensure_future, coro)
+
+    def app_read(self, characteristic, **_kwargs):
+        char_uuid = str(characteristic.uuid).lower()
+        label = CHANNELS.get(char_uuid, (None, "?"))[1]
+        log_packet("APP-READ", label, char_uuid,
+                   characteristic.value or bytearray())
+        return characteristic.value
+
+    async def start_figure_side(self, device):
+        from bleak import BleakClient
+        say("Connecting to the real figure %s ..." % device.address)
+        self.figure = BleakClient(device, timeout=25.0)
+        await self.figure.connect()
+        say("Connected. Pairing (like the probe does)...")
+        try:
+            await self.figure.pair()
+            say("Paired with the figure.")
+        except Exception as exc:
+            say("   (pairing call failed: %s -- continuing)" % exc)
+        for char_uuid in CHANNELS:
+            try:
+                await self.figure.start_notify(
+                    char_uuid, self.figure_notification(char_uuid))
+                say("Subscribed to figure %s" % CHANNELS[char_uuid][1])
+            except Exception as exc:
+                say("   !! could not subscribe to %s (%s)"
+                    % (CHANNELS[char_uuid][1], exc))
+
+    async def start_app_side(self):
+        _patch_bless_advertisement()
+        from bless import (BlessServer, GATTAttributePermissions,
+                           GATTCharacteristicProperties)
+        W = GATTCharacteristicProperties.write
+        WNR = GATTCharacteristicProperties.write_without_response
+        N = GATTCharacteristicProperties.notify
+        RW = (GATTAttributePermissions.readable
+              | GATTAttributePermissions.writeable)
+
+        server = BlessServer(name=FAKE_NAME, loop=self.loop)
+        server.write_request_func = self.app_write
+        server.read_request_func = self.app_read
+
+        await server.add_new_service(LWP_SERVICE_UUID)
+        await server.add_new_characteristic(
+            LWP_SERVICE_UUID, LWP_CHAR_UUID, W | WNR | N, None, RW)
+        await server.add_new_service(OAD_SERVICE_UUID)
+        await server.add_new_characteristic(
+            OAD_SERVICE_UUID, OAD_FFC1, W | WNR | N, None, RW)
+        await server.add_new_characteristic(
+            OAD_SERVICE_UUID, OAD_FFC2, W | WNR | N, None, RW)
+        await server.add_new_characteristic(
+            OAD_SERVICE_UUID, OAD_FFC5, WNR | N, None, RW)
+        await server.start()
+        self.server = server
+        say("Fake figure '%s' is advertising (legacy, BlueZ)." % FAKE_NAME)
+        # Prove what the advertisement actually carries, from the object
+        # BlueZ registered -- not from what we hope it carries.
+        try:
+            adv = server.app.advertisements[0]
+            mfr = {hex(k): bytes(v.value).hex(" ")
+                   for k, v in adv._manufacturer_data.items()}
+            say("Advertisement check: name=%r uuids=%s manufacturer=%s"
+                % (adv._local_name, adv._service_uuids, mfr))
+        except Exception as exc:
+            say("   (could not read back the advertisement: %s)" % exc)
+
+    async def stop(self):
+        try:
+            if self.server is not None:
+                await self.server.stop()
+        except Exception:
+            pass
+        try:
+            if self.figure is not None:
+                await self.figure.disconnect()
+        except Exception:
+            pass
+
+
+async def wait_for_enter():
+    await asyncio.get_running_loop().run_in_executor(None, input)
+
+
+async def async_main():
+    global LOG
+    script_dir = Path(__file__).resolve().parent
+    log_path = script_dir / ("mario-relay-%s.log"
+                             % datetime.now().strftime("%Y%m%d-%H%M%S"))
+    LOG = open(log_path, "w", encoding="utf-8")
+    say("=" * 70)
+    say("LEGO Mario BLE relay (Linux) -- %s"
+        % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    say("Log file: %s" % log_path)
+    say("=" * 70)
+
+    device = await find_figure()
+    if device is None:
+        say("No figure found. Is it ON and near the computer, and is the")
+        say("phone app closed so the figure is free?")
+        return 1
+
+    relay = Relay(asyncio.get_running_loop())
+    try:
+        await relay.start_figure_side(device)
+        await relay.start_app_side()
+        say("")
+        say("*** RELAY IS LIVE ***")
+        say("Open the LEGO app on the phone now and connect to Mario.")
+        say("Press ENTER here to stop the relay.")
+        await wait_for_enter()
+    finally:
+        say("Stopping the relay...")
+        await relay.stop()
+        say("Done. Full log: %s" % log_path)
+        say("Send that file back to Muse.")
+        LOG.close()
+    return 0
+
+
+def main():
+    try:
+        return asyncio.run(async_main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
