@@ -44,6 +44,52 @@ Image Status, 09 Get Profile Version, 10 Get Device Type,
 entry-point / boundary check), 11 incompatible file (BIM or
 firmware version mismatch), 12 auth fail, 15 CCCD not enabled.
 
+## LEGO specifics — verified against Pybricks' source (2026-12-10)
+
+Pybricks ships a working OAD flasher for the Mario figures
+(`pybricksdev/ble/oad/` + `pybricksdev/cli/oad.py`, read directly
+from GitHub master). Points that matter, all checked against the
+code rather than summaries:
+
+- Pybricks flashes Mario over the NORMAL connection — no
+  LPF2-Boot, no reboot. Its scan filter wants LEGO manufacturer
+  data + the LWP service UUID + a Mario/Luigi/Peach/Technic-Move
+  hub-kind byte; then it reads the device type and refuses
+  unknown devices before sending anything.
+- Device type: ffc5 command `0x10`, 4-byte little-endian reply.
+  Mario & friends = `0xFF150409`; Technic Move = `0xFF160409`.
+  Together with block size (cmd `0x01`), software version
+  (`0x07`), profile version (`0x09`) and image status (`0x08`),
+  this is a set of READ-ONLY probes the Pi can run directly
+  against the figure to prove the OAD door answers — no app
+  involved.
+- The command enum in the code matches the TI stock values in
+  this file (block size 0x01, set image count 0x02, start 0x03,
+  enable 0x04, cancel 0x05, get SW version 0x07, get status
+  0x08, get profile version 0x09, get device type 0x10, block
+  response 0x12, erase bonds 0x13), and Start OAD takes NO
+  payload — just the command byte. (An AI research summary of
+  these files misstated several of these; the code wins.)
+- Identify framing confirmed byte-for-byte: struct
+  `<8s2B4sI4s` — exactly the layout the carver parses. The image
+  ID must be `" OAD IMG"` (TI) or `"LEGO 132"` (LEGO); the
+  figure answers one status byte on ffc1 and the flasher aborts
+  unless it is SUCCESS.
+- Block writes confirmed: 4-byte little-endian block number +
+  data, as the carver assumes. Per-block figure responses are
+  6 bytes on ffc5: `12 <status> <next block, 4 bytes LE>`.
+- The firmware file format (pybricksdev/ble/oad/firmware.py):
+  the first 4 bytes of the file are a CRC32 computed over the
+  rest (header + data).
+- The OTHER bootloader in LEGO's docs (service 0x1625, char
+  0x1626, GET_INFO 0x55 / ERASE 0x11 / PROGRAM 0x22 / START_APP
+  0x33, plus a Secondary MAC property 0x0E "used for the Boot
+  Loader task") is the Powered Up HUB path. The Mario figure's
+  measured update mode does not match it: same address, same
+  services, only the manufacturer mode byte flips to 02. The
+  LEGO phone app's Mario flow (LPF2-Boot, then silence in our
+  relay captures) is its own thing — still to be observed.
+
 ## Identity checks — what the profile does NOT do
 
 Stock OAD never checks the distributor's Bluetooth address or

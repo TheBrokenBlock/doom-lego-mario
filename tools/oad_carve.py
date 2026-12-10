@@ -113,7 +113,13 @@ def main():
         uid = identify[:8]
         img_len = int.from_bytes(identify[14:18], "little")
         swver = identify[18:22]
-        print("Identify packet: UID %s" % uid.hex(" "))
+        uid_ascii = "".join(
+            chr(b) if 32 <= b < 127 else "." for b in uid)
+        print("Identify packet: image ID %s (\"%s\")"
+              % (uid.hex(" "), uid_ascii))
+        if uid_ascii.strip() in ("LEGO 132", "OAD IMG"):
+            print("  (recognised image ID -- the value Pybricks' "
+                  "flasher accepts for these devices)")
         print("  BIM version %d, header version %d"
               % (identify[8], identify[9]))
         print("  copy status %d, CRC status %d, image type %d, "
