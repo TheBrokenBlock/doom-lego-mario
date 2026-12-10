@@ -301,6 +301,14 @@ class Relay:
         self.figure_gone = asyncio.Event()
         self.app_writes = 0
         self.fig_notes = 0
+        # Forward-path accounting (v8): every packet the relay moves
+        # is counted, and every failed forward is logged loudly, so a
+        # log can PROVE whether anything was lost instead of anyone
+        # having to take the relay's word for it.
+        self.fwd_ok = 0          # app writes confirmed written to the figure
+        self.fwd_failed = 0      # app writes whose forward raised
+        self.appbound_failed = 0  # figure notifications the fake failed to pass on
+        self.dropped_no_app = 0  # figure notifications arrived while no app side was up
         self.last_app_write = 0.0
         self.tasks = []
         self._agent_bus = None
@@ -341,6 +349,7 @@ class Relay:
                         "handoff in 2 s...")
                     self.loop.call_later(2.0, self._schedule_handoff)
             if self.server is None:
+                self.dropped_no_app += 1
                 return
             try:
                 ch = self.server.get_characteristic(char_uuid)
@@ -352,6 +361,7 @@ class Relay:
                         self.loop.call_soon_threadsafe(
                             asyncio.ensure_future, res)
             except Exception as exc:
+                self.appbound_failed += 1
                 say("   !! forward to app failed (%s)" % exc)
         return handler
 
@@ -417,6 +427,11 @@ class Relay:
             kwargs.pop("adapter", None)
             self.figure = BleakClient(device, **kwargs)
         await self.figure.connect()
+        try:
+            say("Figure link MTU: %s (max write payload %s bytes)"
+                % (self.figure.mtu_size, self.figure.mtu_size - 3))
+        except Exception:
+            pass
         say("Connected. Pairing (like the probe does)...")
         try:
             await asyncio.wait_for(self.figure.pair(), timeout=30)
@@ -486,11 +501,31 @@ class Relay:
                 say(">> UPDATE SEQUENCE STARTED: the app just told "
                     "the figure to enter its bootloader (LPF2-Boot).")
         if self.figure is None or not self.figure.is_connected:
-            say("   !! figure link is down -- write dropped")
+            self.fwd_failed += 1
+            say("   !! figure link is down -- app write #%d dropped"
+                % self.app_writes)
             return
-        coro = self.figure.write_gatt_char(char_uuid, bytes(value),
-                                           response=False)
-        self.loop.call_soon_threadsafe(asyncio.ensure_future, coro)
+        self.loop.call_soon_threadsafe(
+            asyncio.ensure_future,
+            self._forward_to_figure(char_uuid, bytes(value),
+                                    self.app_writes))
+
+    async def _forward_to_figure(self, char_uuid, data, seq):
+        """The actual app->figure hop, with accounting. Before v8
+        this was a bare fire-and-forget task: if the write to the
+        figure raised, the exception died inside the task and the
+        log said nothing -- a lost packet would have been invisible.
+        Now a failure names the exact packet it took with it."""
+        try:
+            await self.figure.write_gatt_char(char_uuid, data,
+                                              response=False)
+            self.fwd_ok += 1
+        except Exception as exc:
+            self.fwd_failed += 1
+            say("   !! FORWARD TO FIGURE FAILED for app write #%d "
+                "(%s, %d bytes, starts %s): %s"
+                % (seq, CHANNELS[char_uuid][1], len(data),
+                   data[:8].hex(" "), exc))
 
     def app_read(self, characteristic, **_kwargs):
         char_uuid = str(characteristic.uuid).lower()
@@ -506,9 +541,12 @@ class Relay:
                 up = (self.figure is not None
                       and self.figure.is_connected)
                 say(".. heartbeat: figure link %s, app writes so far "
-                    "%d, figure notifications so far %d"
+                    "%d (forwarded ok %d, FAILED %d), figure "
+                    "notifications so far %d (to-app failures %d, "
+                    "dropped no-app %d)"
                     % ("UP" if up else "DOWN", self.app_writes,
-                       self.fig_notes))
+                       self.fwd_ok, self.fwd_failed, self.fig_notes,
+                       self.appbound_failed, self.dropped_no_app))
 
     async def start_app_side(self, name=FAKE_NAME, boot_first=False):
         _patch_bless_advertisement()
@@ -714,6 +752,11 @@ class Relay:
             kwargs.pop("adapter", None)
             self.figure = BleakClient(device, **kwargs)
         await self.figure.connect()
+        try:
+            say("Bootloader link MTU: %s (max write payload %s bytes)"
+                % (self.figure.mtu_size, self.figure.mtu_size - 3))
+        except Exception:
+            pass
         say("Connected to the bootloader. Its GATT table:")
         try:
             for svc in self.figure.services:
