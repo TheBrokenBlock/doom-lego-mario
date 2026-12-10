@@ -47,6 +47,20 @@ auto-accepts everything, so the Pi pairs exactly like the gadget it
 is impersonating, on both links. Pairing also gets a 30 s timeout so
 it can never wedge the relay silently again.
 
+v4 (same night): the update deadlock, decoded from a captured log.
+Pressing update makes the app send LWP3 type 0x10 "LPF2-Boot" (enter
+bootloader) and the figure replies Hub Action 0x32 "will go into
+boot mode" -- then each side waits for the other: the app waits for
+the figure to vanish and reappear as a bootloader, the figure waits
+for its central to DISCONNECT before rebooting, and through the
+tunnel its central is this relay, which was holding the link open.
+v4 performs the BOOTLOADER HANDOFF: on the 0x32 ack it releases both
+links, hunts for the rebooted bootloader (logging every advertiser),
+connects to it, and serves a clone of it to the app so the firmware
+transfer itself flows through the tunnel, fully logged. When the
+bootloader link drops (update finished, figure rebooting), normal
+relay mode restores itself.
+
 RUN ORDER:
   1. On the Linux machine, open a terminal in this folder.
   2. bash linux_setup.sh        (installs deps, sets adapter name)
@@ -82,6 +96,11 @@ FAKE_NAME = "Mario QpES"   # the real figure's advertised name (measured)
 # empty, so the relay patches it in (see _patch_bless_advertisement).
 MANUFACTURER_COMPANY_ID = 0x0397          # LEGO System A/S
 MANUFACTURER_DATA = bytes([0x00, 0x43, 0x03, 0xFF, 0xFF, 0x00])
+
+# What the fake currently advertises as its manufacturer block. The
+# advertisement patch reads this at server-start time; the bootloader
+# handoff swaps it for the bootloader's own block and back.
+ADV_MFR_DATA = MANUFACTURER_DATA
 
 CHANNELS = {
     LWP_CHAR_UUID: (LWP_SERVICE_UUID, "LWP3"),
@@ -131,7 +150,7 @@ def _patch_bless_advertisement():
     def patched(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
         self._manufacturer_data = {
-            MANUFACTURER_COMPANY_ID: Variant("ay", MANUFACTURER_DATA),
+            MANUFACTURER_COMPANY_ID: Variant("ay", ADV_MFR_DATA),
         }
 
     BlueZLEAdvertisement.__init__ = patched
@@ -233,17 +252,40 @@ class Relay:
         self._agent_bus = None
         self._agent_mgr = None
         self._agent_path = "/org/muse/marioagent"
+        self.mode = "app"            # app | handoff | boot
+        self._boot_requested = False
+        self._handoff_started = False
+        self._restore_started = False
 
     # ------------------------------------------------------------ figure
     def _figure_disconnected(self, _client):
         say("!! FIGURE LINK DOWN -- the connection to the real figure "
             "dropped.")
         self.figure_gone.set()
+        if self.mode == "boot" and not self._restore_started:
+            self._restore_started = True
+            say("The bootloader link is down -- the figure should be "
+                "rebooting; restoring normal relay mode...")
+            try:
+                asyncio.ensure_future(self._restore_normal_mode())
+            except RuntimeError:
+                self.loop.call_soon_threadsafe(
+                    asyncio.ensure_future, self._restore_normal_mode())
 
     def figure_notification(self, char_uuid):
         def handler(_sender, data):
             self.fig_notes += 1
             log_packet("FIG->APP", CHANNELS[char_uuid][1], char_uuid, data)
+            if (char_uuid == LWP_CHAR_UUID and self.mode == "app"
+                    and self._boot_requested
+                    and not self._handoff_started):
+                raw = bytes(data)
+                if len(raw) >= 4 and raw[2] == 0x02 and raw[3] == 0x32:
+                    self._handoff_started = True
+                    say(">> Boot ack received (the figure WILL go "
+                        "into boot mode). Starting the bootloader "
+                        "handoff in 2 s...")
+                    self.loop.call_later(2.0, self._schedule_handoff)
             if self.server is None:
                 return
             try:
@@ -349,6 +391,8 @@ class Relay:
             self.figure_gone.clear()
             if not self.running:
                 break
+            if self.mode != "app":
+                continue
             say("Reconnecting to the figure in 3 s...")
             await asyncio.sleep(3)
             while self.running:
@@ -380,6 +424,13 @@ class Relay:
         self.last_app_write = now
         self.app_writes += 1
         log_packet("APP->FIG", label, char_uuid, value)
+        if char_uuid == LWP_CHAR_UUID and self.mode == "app":
+            raw = bytes(value)
+            if len(raw) >= 4 and raw[2] == 0x10 \
+                    and b"LPF2-Boot" in raw:
+                self._boot_requested = True
+                say(">> UPDATE SEQUENCE STARTED: the app just told "
+                    "the figure to enter its bootloader (LPF2-Boot).")
         if self.figure is None or not self.figure.is_connected:
             say("   !! figure link is down -- write dropped")
             return
@@ -405,7 +456,7 @@ class Relay:
                     % ("UP" if up else "DOWN", self.app_writes,
                        self.fig_notes))
 
-    async def start_app_side(self):
+    async def start_app_side(self, name=FAKE_NAME, boot_first=False):
         _patch_bless_advertisement()
         from bless import (BlessServer, GATTAttributePermissions,
                            GATTCharacteristicProperties)
@@ -415,7 +466,7 @@ class Relay:
         RW = (GATTAttributePermissions.readable
               | GATTAttributePermissions.writeable)
 
-        kwargs = {"name": FAKE_NAME, "loop": self.loop}
+        kwargs = {"name": name, "loop": self.loop}
         if self.app_adapter:
             kwargs["adapter"] = self.app_adapter
         try:
@@ -426,19 +477,25 @@ class Relay:
         server.write_request_func = self.app_write
         server.read_request_func = self.app_read
 
-        await server.add_new_service(LWP_SERVICE_UUID)
-        await server.add_new_characteristic(
-            LWP_SERVICE_UUID, LWP_CHAR_UUID, W | WNR | N, None, RW)
-        await server.add_new_service(OAD_SERVICE_UUID)
-        await server.add_new_characteristic(
-            OAD_SERVICE_UUID, OAD_FFC1, W | WNR | N, None, RW)
-        await server.add_new_characteristic(
-            OAD_SERVICE_UUID, OAD_FFC2, W | WNR | N, None, RW)
-        await server.add_new_characteristic(
-            OAD_SERVICE_UUID, OAD_FFC5, WNR | N, None, RW)
+        # bless advertises the FIRST service registered, so in the
+        # bootloader phase the OAD service goes first when the real
+        # bootloader advertised it.
+        layout = [
+            (LWP_SERVICE_UUID, [(LWP_CHAR_UUID, W | WNR | N)]),
+            (OAD_SERVICE_UUID, [(OAD_FFC1, W | WNR | N),
+                                (OAD_FFC2, W | WNR | N),
+                                (OAD_FFC5, WNR | N)]),
+        ]
+        if boot_first:
+            layout.reverse()
+        for svc_uuid, chars in layout:
+            await server.add_new_service(svc_uuid)
+            for char_uuid, props in chars:
+                await server.add_new_characteristic(
+                    svc_uuid, char_uuid, props, None, RW)
         await server.start()
         self.server = server
-        say("Fake figure '%s' is advertising (legacy, BlueZ)." % FAKE_NAME)
+        say("Fake figure '%s' is advertising (legacy, BlueZ)." % name)
         # Prove what the advertisement actually carries, from the object
         # BlueZ registered -- not from what we hope it carries.
         try:
@@ -449,6 +506,200 @@ class Relay:
                 % (adv._local_name, adv._service_uuids, mfr))
         except Exception as exc:
             say("   (could not read back the advertisement: %s)" % exc)
+
+    # ------------------------------------------------- bootloader handoff
+    def _schedule_handoff(self):
+        task = asyncio.ensure_future(self._boot_handoff())
+        self.tasks.append(task)
+
+    async def _boot_handoff(self):
+        if self.mode != "app" or not self.running:
+            return
+        self.mode = "handoff"
+        say("=" * 60)
+        say("BOOT HANDOFF: releasing both links so the figure can "
+            "reboot into its bootloader...")
+        try:
+            if self.figure is not None:
+                await self.figure.disconnect()
+        except Exception:
+            pass
+        self.figure = None
+        try:
+            if self.server is not None:
+                await self.server.stop()
+        except Exception:
+            pass
+        self.server = None
+        say("Both links released. The figure should now reboot "
+            "into boot mode.")
+        await asyncio.sleep(2)
+        if not self.running:
+            return
+        try:
+            found = await self._hunt_bootloader(seconds=30)
+        except Exception as exc:
+            say("!! bootloader hunt failed (%s)" % exc)
+            found = None
+        if not self.running:
+            return
+        if found is None:
+            say("!! no bootloader found -- restoring normal mode.")
+            await self._restore_normal_mode()
+            return
+        device, adv = found
+        try:
+            await self._connect_bootloader(device, adv)
+            await self._start_boot_fake(adv)
+        except Exception as exc:
+            say("!! bootloader setup failed (%s) -- restoring "
+                "normal mode." % exc)
+            await self._restore_normal_mode()
+            return
+        self.mode = "boot"
+        self._restore_started = False
+        say("*** BOOTLOADER TUNNEL LIVE ***")
+        say("The app should now find the 'figure' again and start "
+            "sending the firmware. Every block is being logged.")
+
+    async def _hunt_bootloader(self, seconds=30):
+        from bleak import BleakScanner
+        say("Hunting for the bootloader for %d s -- logging every "
+            "advertiser I see:" % seconds)
+        seen = {}
+
+        def cb(device, adv):
+            if device.address in seen:
+                return
+            seen[device.address] = (device, adv)
+            uuids = [u.lower() for u in (adv.service_uuids or [])]
+            mfr = {hex(k): bytes(v).hex(" ")
+                   for k, v in (adv.manufacturer_data or {}).items()}
+            say("   adv: name=%r addr=%s uuids=%s manufacturer=%s"
+                % (adv.local_name or device.name, device.address,
+                   uuids, mfr))
+
+        kwargs = {"adapter": self.figure_adapter} \
+            if self.figure_adapter else {}
+        try:
+            scanner = BleakScanner(detection_callback=cb, **kwargs)
+        except TypeError:
+            scanner = BleakScanner(detection_callback=cb)
+        await scanner.start()
+        await asyncio.sleep(seconds)
+        await scanner.stop()
+        for want, why in (
+                (OAD_SERVICE_UUID, "advertises the OAD service"),
+                (LWP_SERVICE_UUID, "advertises the LWP service")):
+            for device, adv in seen.values():
+                uuids = [u.lower() for u in (adv.service_uuids or [])]
+                if want in uuids:
+                    say("Bootloader candidate (%s): %r at %s"
+                        % (why, adv.local_name or device.name,
+                           device.address))
+                    return device, adv
+        for device, adv in seen.values():
+            name = (adv.local_name or device.name or "").lower()
+            if "boot" in name or "lpf2" in name:
+                say("Bootloader candidate (name): %r at %s"
+                    % (adv.local_name, device.address))
+                return device, adv
+        return None
+
+    async def _connect_bootloader(self, device, adv):
+        from bleak import BleakClient
+        say("Connecting to the bootloader %s ..." % device.address)
+        kwargs = {"timeout": 25.0,
+                  "disconnected_callback": self._figure_disconnected}
+        if self.figure_adapter:
+            kwargs["adapter"] = self.figure_adapter
+        try:
+            self.figure = BleakClient(device, **kwargs)
+        except TypeError:
+            kwargs.pop("adapter", None)
+            self.figure = BleakClient(device, **kwargs)
+        await self.figure.connect()
+        say("Connected to the bootloader. Its GATT table:")
+        try:
+            for svc in self.figure.services:
+                say("   service %s" % svc.uuid)
+                for ch in svc.characteristics:
+                    say("      char %s props=%s"
+                        % (ch.uuid, ",".join(ch.properties)))
+        except Exception as exc:
+            say("   (could not dump the GATT table: %s)" % exc)
+
+        async def subscribe_all():
+            done = []
+            for char_uuid in CHANNELS:
+                try:
+                    await self.figure.start_notify(
+                        char_uuid,
+                        self.figure_notification(char_uuid))
+                    done.append(CHANNELS[char_uuid][1])
+                except Exception as exc:
+                    say("   (boot: cannot subscribe to %s: %s)"
+                        % (CHANNELS[char_uuid][1], exc))
+            return done
+
+        done = await subscribe_all()
+        if not done:
+            say("No subscriptions worked -- trying pairing with "
+                "the bootloader, then subscribing again...")
+            try:
+                await asyncio.wait_for(self.figure.pair(),
+                                       timeout=20)
+                done = await subscribe_all()
+            except Exception as exc:
+                say("   (boot pairing attempt failed: %s)" % exc)
+        say("Bootloader subscriptions: %s"
+            % (", ".join(done) or "NONE"))
+
+    async def _start_boot_fake(self, adv):
+        global ADV_MFR_DATA
+        mfr = adv.manufacturer_data or {}
+        if mfr:
+            ADV_MFR_DATA = bytes(next(iter(mfr.values())))
+            say("Cloning the bootloader's manufacturer block: %s"
+                % ADV_MFR_DATA.hex(" "))
+        name = adv.local_name or FAKE_NAME
+        uuids = [u.lower() for u in (adv.service_uuids or [])]
+        await self.start_app_side(
+            name=name, boot_first=OAD_SERVICE_UUID in uuids)
+        say("Bootloader clone is advertising as %r." % name)
+
+    async def _restore_normal_mode(self):
+        global ADV_MFR_DATA
+        self.mode = "handoff"
+        say("Restoring normal relay mode...")
+        try:
+            if self.server is not None:
+                await self.server.stop()
+        except Exception:
+            pass
+        self.server = None
+        try:
+            if self.figure is not None:
+                await self.figure.disconnect()
+        except Exception:
+            pass
+        self.figure = None
+        ADV_MFR_DATA = MANUFACTURER_DATA
+        self._boot_requested = False
+        self._handoff_started = False
+        device = await find_figure(adapter=self.figure_adapter)
+        if device is None:
+            say("!! figure not found for normal mode -- press "
+                "ENTER and start the relay again.")
+            self.mode = "app"
+            self._restore_started = False
+            return
+        await self.connect_figure(device)
+        await self.start_app_side()
+        self.figure_gone.clear()
+        self.mode = "app"
+        self._restore_started = False
+        say("Normal relay mode restored.")
 
     async def stop(self):
         self.running = False
