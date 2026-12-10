@@ -1021,7 +1021,12 @@ class Relay:
 
 
 async def wait_for_enter():
-    await asyncio.get_running_loop().run_in_executor(None, input)
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, input)
+    except EOFError:
+        # Headless run (stdin closed or /dev/null): there is no
+        # ENTER to wait for -- just run until killed.
+        await asyncio.Event().wait()
 
 
 async def async_main():
