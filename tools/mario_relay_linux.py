@@ -411,6 +411,13 @@ class Relay:
         self.fwd_failed = 0      # app writes whose forward raised
         self.appbound_failed = 0  # figure notifications the fake failed to pass on
         self.dropped_no_app = 0  # figure notifications arrived while no app side was up
+        # Identity consistency (v10): the app-adapter's own address
+        # as bytes, once known. The fake presents THIS as the hub's
+        # primary MAC (see _maybe_rewrite), so the identity the app
+        # learns from the figure's own property matches the address
+        # it is actually connected to.
+        self.app_mac_bytes = None
+        self._mac_rewrite_noted = False
         self.last_app_write = 0.0
         self.tasks = []
         self._agent_bus = None
@@ -436,6 +443,34 @@ class Relay:
                 self.loop.call_soon_threadsafe(
                     asyncio.ensure_future, self._restore_normal_mode())
 
+    def _maybe_rewrite(self, char_uuid, data):
+        """Identity consistency (v10): if this is the figure's Hub
+        Property answer for the primary MAC (type 0x01, property
+        0x0D, op 0x06 Update), present the app adapter's own
+        address instead of the figure's real one. The app learns
+        'the hub's MAC' from this very answer; making it match the
+        address the app is actually connected to keeps the
+        presented identity self-consistent. The relay log always
+        shows the figure's original bytes -- only what the fake
+        forwards to the app is rewritten. Everything else passes
+        through untouched."""
+        if char_uuid != LWP_CHAR_UUID or not self.app_mac_bytes:
+            return data
+        raw = bytes(data)
+        if (len(raw) >= 11 and raw[2] == 0x01 and raw[3] == 0x0D
+                and raw[4] == 0x06
+                and raw[5:11] != self.app_mac_bytes):
+            if not self._mac_rewrite_noted:
+                self._mac_rewrite_noted = True
+                say("   ** identity consistency: presenting this "
+                    "adapter's address (%s) as the hub primary MAC "
+                    "(the figure reported %s)"
+                    % (":".join("%02X" % b
+                                for b in self.app_mac_bytes),
+                       ":".join("%02X" % b for b in raw[5:11])))
+            return raw[:5] + self.app_mac_bytes + raw[11:]
+        return data
+
     def figure_notification(self, char_uuid):
         def handler(_sender, data):
             self.fig_notes += 1
@@ -453,10 +488,11 @@ class Relay:
             if self.server is None:
                 self.dropped_no_app += 1
                 return
+            fwd = self._maybe_rewrite(char_uuid, data)
             try:
                 ch = self.server.get_characteristic(char_uuid)
                 if ch is not None:
-                    ch.value = bytearray(data)
+                    ch.value = bytearray(fwd)
                     res = self.server.update_value(CHANNELS[char_uuid][0],
                                                    char_uuid)
                     if inspect.isawaitable(res):
@@ -651,6 +687,17 @@ class Relay:
                        self.appbound_failed, self.dropped_no_app))
 
     async def start_app_side(self, name=FAKE_NAME, boot_first=False):
+        if self.app_mac_bytes is None:
+            addr = adapter_address(self.app_adapter or "hci0")
+            if addr:
+                try:
+                    self.app_mac_bytes = bytes(
+                        int(part, 16) for part in addr.split(":"))
+                    say("Identity consistency: this adapter is %s; "
+                        "the fake presents that as the hub's "
+                        "primary MAC." % addr)
+                except Exception:
+                    self.app_mac_bytes = None
         _patch_bless_advertisement()
         from bless import (BlessServer, GATTAttributePermissions,
                            GATTCharacteristicProperties)
