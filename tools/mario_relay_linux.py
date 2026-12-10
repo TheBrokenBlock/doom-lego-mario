@@ -9,13 +9,32 @@ would not:
 
   * working LEGACY advertisements (what the phone app can hear),
   * the adapter name set to the figure's real advertised name,
-  * the LEGO service UUID in the advertisement.
+  * the LEGO service UUID in the advertisement,
+  * the figure's manufacturer block in the advertisement (patched
+    into bless -- see _patch_bless_advertisement; the app identifies
+    WHICH character it sees from those bytes, and every fake lacking
+    them was ignored).
 
-A Linux machine with a Bluetooth radio (a Raspberry Pi is perfect;
-a PC booted from a live USB also works) connects to the real figure
-as a central (bleak), advertises and serves the fake figure (bless),
-forwards everything both ways, and logs every packet to a timestamped
-file -- including firmware-update blocks, carvable afterwards.
+A Linux machine with a Bluetooth radio (a Raspberry Pi is perfect)
+connects to the real figure as a central (bleak), advertises and
+serves the fake figure (bless), forwards everything both ways, and
+logs every packet to a timestamped file -- including firmware-update
+blocks, carvable afterwards.
+
+v2 (2026-12-09, after the first successful app connection): the app
+completed its whole setup interview through the tunnel, then the
+link kept dropping and reconnecting. v2 adds the forensics and the
+self-healing for that:
+
+  * the figure link is SUPERVISED -- if it drops, the relay rescans
+    and reconnects on its own and logs it;
+  * both links report in a heartbeat line every 30 s;
+  * app activity resuming after a silence is marked in the log (a
+    (re)connect has a visible seam);
+  * each radio role can be pinned to its own adapter
+    (--app-adapter / --figure-adapter, e.g. hci1 for a USB Bluetooth
+    dongle) so the two links can live on separate radios instead of
+    timesharing the Pi's one chip.
 
 RUN ORDER:
   1. On the Linux machine, open a terminal in this folder.
@@ -29,9 +48,11 @@ FIRST RUN = CONNECT-ONLY TEST, same rule as always: no update through
 the tunnel until a plain app session passes cleanly.
 """
 
+import argparse
 import asyncio
 import inspect
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -74,7 +95,8 @@ def say(text=""):
 
 def log_packet(direction, label, uuid, data):
     say("[%s] %s %-8s %s  %s"
-        % (stamp(), direction, label, uuid.split("-")[0], bytes(data).hex(" ")))
+        % (stamp(), direction, label, uuid.split("-")[0],
+           bytes(data).hex(" ")))
 
 
 def _patch_bless_advertisement():
@@ -105,7 +127,7 @@ def _patch_bless_advertisement():
     say("Advertisement patch applied (manufacturer data will be cloned).")
 
 
-async def find_figure(seconds=15.0):
+async def find_figure(seconds=15.0, adapter=None):
     from bleak import BleakScanner
     say("Scanning for the real figure (%ds)..." % seconds)
     found = {}
@@ -116,7 +138,11 @@ async def find_figure(seconds=15.0):
         if LWP_SERVICE_UUID in uuids or "mario" in name.lower():
             found[device.address] = (device, adv)
 
-    scanner = BleakScanner(detection_callback=cb)
+    kwargs = {"adapter": adapter} if adapter else {}
+    try:
+        scanner = BleakScanner(detection_callback=cb, **kwargs)
+    except TypeError:
+        scanner = BleakScanner(detection_callback=cb)
     await scanner.start()
     await asyncio.sleep(seconds)
     await scanner.stop()
@@ -127,14 +153,28 @@ async def find_figure(seconds=15.0):
 
 
 class Relay:
-    def __init__(self, loop):
+    def __init__(self, loop, figure_adapter=None, app_adapter=None):
         self.loop = loop
         self.figure = None
         self.server = None
+        self.figure_adapter = figure_adapter
+        self.app_adapter = app_adapter
+        self.running = True
+        self.figure_gone = asyncio.Event()
+        self.app_writes = 0
+        self.fig_notes = 0
+        self.last_app_write = 0.0
+        self.tasks = []
 
-    # figure -> app
+    # ------------------------------------------------------------ figure
+    def _figure_disconnected(self, _client):
+        say("!! FIGURE LINK DOWN -- the connection to the real figure "
+            "dropped.")
+        self.figure_gone.set()
+
     def figure_notification(self, char_uuid):
         def handler(_sender, data):
+            self.fig_notes += 1
             log_packet("FIG->APP", CHANNELS[char_uuid][1], char_uuid, data)
             if self.server is None:
                 return
@@ -151,29 +191,18 @@ class Relay:
                 say("   !! forward to app failed (%s)" % exc)
         return handler
 
-    # app -> figure
-    def app_write(self, characteristic, value, **_kwargs):
-        char_uuid = str(characteristic.uuid).lower()
-        label = CHANNELS.get(char_uuid, (None, "?"))[1]
-        log_packet("APP->FIG", label, char_uuid, value)
-        if self.figure is None:
-            say("   !! no figure connected -- write dropped")
-            return
-        coro = self.figure.write_gatt_char(char_uuid, bytes(value),
-                                           response=False)
-        self.loop.call_soon_threadsafe(asyncio.ensure_future, coro)
-
-    def app_read(self, characteristic, **_kwargs):
-        char_uuid = str(characteristic.uuid).lower()
-        label = CHANNELS.get(char_uuid, (None, "?"))[1]
-        log_packet("APP-READ", label, char_uuid,
-                   characteristic.value or bytearray())
-        return characteristic.value
-
-    async def start_figure_side(self, device):
+    async def connect_figure(self, device):
         from bleak import BleakClient
         say("Connecting to the real figure %s ..." % device.address)
-        self.figure = BleakClient(device, timeout=25.0)
+        kwargs = {"timeout": 25.0,
+                  "disconnected_callback": self._figure_disconnected}
+        if self.figure_adapter:
+            kwargs["adapter"] = self.figure_adapter
+        try:
+            self.figure = BleakClient(device, **kwargs)
+        except TypeError:
+            kwargs.pop("adapter", None)
+            self.figure = BleakClient(device, **kwargs)
         await self.figure.connect()
         say("Connected. Pairing (like the probe does)...")
         try:
@@ -190,6 +219,69 @@ class Relay:
                 say("   !! could not subscribe to %s (%s)"
                     % (CHANNELS[char_uuid][1], exc))
 
+    async def figure_supervisor(self):
+        """If the figure link drops, get it back without human help."""
+        while self.running:
+            await self.figure_gone.wait()
+            self.figure_gone.clear()
+            if not self.running:
+                break
+            say("Reconnecting to the figure in 3 s...")
+            await asyncio.sleep(3)
+            while self.running:
+                try:
+                    device = await find_figure(
+                        adapter=self.figure_adapter)
+                    if device is None:
+                        raise RuntimeError("figure not found in scan")
+                    await self.connect_figure(device)
+                    say("Figure link restored.")
+                    break
+                except Exception as exc:
+                    say("   reconnect attempt failed (%s); "
+                        "retrying in 5 s..." % exc)
+                    await asyncio.sleep(5)
+
+    async def start_figure_side(self, device):
+        await self.connect_figure(device)
+        self.tasks.append(asyncio.ensure_future(self.figure_supervisor()))
+
+    # --------------------------------------------------------------- app
+    def app_write(self, characteristic, value, **_kwargs):
+        char_uuid = str(characteristic.uuid).lower()
+        label = CHANNELS.get(char_uuid, (None, "?"))[1]
+        now = time.monotonic()
+        if self.last_app_write and now - self.last_app_write >= 10:
+            say("-- app active again after %.0f s of silence "
+                "(likely a (re)connect) --" % (now - self.last_app_write))
+        self.last_app_write = now
+        self.app_writes += 1
+        log_packet("APP->FIG", label, char_uuid, value)
+        if self.figure is None or not self.figure.is_connected:
+            say("   !! figure link is down -- write dropped")
+            return
+        coro = self.figure.write_gatt_char(char_uuid, bytes(value),
+                                           response=False)
+        self.loop.call_soon_threadsafe(asyncio.ensure_future, coro)
+
+    def app_read(self, characteristic, **_kwargs):
+        char_uuid = str(characteristic.uuid).lower()
+        label = CHANNELS.get(char_uuid, (None, "?"))[1]
+        log_packet("APP-READ", label, char_uuid,
+                   characteristic.value or bytearray())
+        return characteristic.value
+
+    async def heartbeat(self):
+        while self.running:
+            await asyncio.sleep(30)
+            if self.running:
+                up = (self.figure is not None
+                      and self.figure.is_connected)
+                say(".. heartbeat: figure link %s, app writes so far "
+                    "%d, figure notifications so far %d"
+                    % ("UP" if up else "DOWN", self.app_writes,
+                       self.fig_notes))
+
     async def start_app_side(self):
         _patch_bless_advertisement()
         from bless import (BlessServer, GATTAttributePermissions,
@@ -200,7 +292,14 @@ class Relay:
         RW = (GATTAttributePermissions.readable
               | GATTAttributePermissions.writeable)
 
-        server = BlessServer(name=FAKE_NAME, loop=self.loop)
+        kwargs = {"name": FAKE_NAME, "loop": self.loop}
+        if self.app_adapter:
+            kwargs["adapter"] = self.app_adapter
+        try:
+            server = BlessServer(**kwargs)
+        except TypeError:
+            kwargs.pop("adapter", None)
+            server = BlessServer(**kwargs)
         server.write_request_func = self.app_write
         server.read_request_func = self.app_read
 
@@ -229,6 +328,10 @@ class Relay:
             say("   (could not read back the advertisement: %s)" % exc)
 
     async def stop(self):
+        self.running = False
+        self.figure_gone.set()
+        for task in self.tasks:
+            task.cancel()
         try:
             if self.server is not None:
                 await self.server.stop()
@@ -247,26 +350,44 @@ async def wait_for_enter():
 
 async def async_main():
     global LOG
+    parser = argparse.ArgumentParser(description="Mario BLE relay (Linux)")
+    parser.add_argument("--figure-adapter", default=None,
+                        help="adapter for the link TO the figure, "
+                             "e.g. hci1 (default: system default)")
+    parser.add_argument("--app-adapter", default=None,
+                        help="adapter for the fake figure the app "
+                             "connects to, e.g. hci0 (default: system "
+                             "default)")
+    args = parser.parse_args()
+
     script_dir = Path(__file__).resolve().parent
     log_path = script_dir / ("mario-relay-%s.log"
                              % datetime.now().strftime("%Y%m%d-%H%M%S"))
     LOG = open(log_path, "w", encoding="utf-8")
     say("=" * 70)
-    say("LEGO Mario BLE relay (Linux) -- %s"
+    say("LEGO Mario BLE relay (Linux) v2 -- %s"
         % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     say("Log file: %s" % log_path)
+    if args.figure_adapter or args.app_adapter:
+        say("Adapters: figure=%s, app=%s"
+            % (args.figure_adapter or "default",
+               args.app_adapter or "default"))
     say("=" * 70)
 
-    device = await find_figure()
+    device = await find_figure(adapter=args.figure_adapter)
     if device is None:
         say("No figure found. Is it ON and near the computer, and is the")
         say("phone app closed so the figure is free?")
+        LOG.close()
         return 1
 
-    relay = Relay(asyncio.get_running_loop())
+    relay = Relay(asyncio.get_running_loop(),
+                  figure_adapter=args.figure_adapter,
+                  app_adapter=args.app_adapter)
     try:
         await relay.start_figure_side(device)
         await relay.start_app_side()
+        relay.tasks.append(asyncio.ensure_future(relay.heartbeat()))
         say("")
         say("*** RELAY IS LIVE ***")
         say("Open the LEGO app on the phone now and connect to Mario.")
