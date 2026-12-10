@@ -36,6 +36,17 @@ self-healing for that:
     dongle) so the two links can live on separate radios instead of
     timesharing the Pi's one chip.
 
+v3 (same night): pairing broke -- a "does the other screen show this
+code?" prompt appeared and connecting hung. Cause: the real figure
+is a screenless NoInputNoOutput gadget, so pairing with it is always
+silent "Just Works". The Pi is a full computer whose Bluetooth agent
+claims a display, which upgrades pairing to numeric comparison --
+a code check a fake figure can never answer. v3 registers the
+relay's OWN BlueZ pairing agent with NoInputNoOutput capability and
+auto-accepts everything, so the Pi pairs exactly like the gadget it
+is impersonating, on both links. Pairing also gets a 30 s timeout so
+it can never wedge the relay silently again.
+
 RUN ORDER:
   1. On the Linux machine, open a terminal in this folder.
   2. bash linux_setup.sh        (installs deps, sets adapter name)
@@ -127,6 +138,60 @@ def _patch_bless_advertisement():
     say("Advertisement patch applied (manufacturer data will be cloned).")
 
 
+try:
+    from dbus_next.service import ServiceInterface, method as _dbus_method
+    _HAVE_DBUS_SERVICE = True
+except Exception:  # pragma: no cover - dbus_next ships with bless
+    ServiceInterface = object
+    _HAVE_DBUS_SERVICE = False
+
+
+if _HAVE_DBUS_SERVICE:
+
+    class _PairingAgent(ServiceInterface):
+        """A BlueZ pairing agent that behaves like a screenless gadget:
+        NoInputNoOutput, and every request auto-accepted. This is what
+        makes pairing with the Pi identical to pairing with the real
+        figure -- silent, no codes, no prompts, on either link."""
+
+        def __init__(self):
+            super().__init__("org.bluez.Agent1")
+
+        @_dbus_method()
+        def Release(self):
+            pass
+
+        @_dbus_method()
+        def RequestPinCode(self, device: "o") -> "s":
+            return "0000"
+
+        @_dbus_method()
+        def RequestPasskey(self, device: "o") -> "u":
+            return 0
+
+        @_dbus_method()
+        def DisplayPasskey(self, device: "o", passkey: "u",
+                           entered: "q"):
+            pass
+
+        @_dbus_method()
+        def RequestConfirmation(self, device: "o", passkey: "u"):
+            say("Pairing: auto-confirmed code %06u for %s"
+                % (passkey, device))
+
+        @_dbus_method()
+        def RequestAuthorization(self, device: "o"):
+            say("Pairing: auto-authorized %s" % device)
+
+        @_dbus_method()
+        def AuthorizeService(self, device: "o", uuid: "s"):
+            pass
+
+        @_dbus_method()
+        def Cancel(self):
+            pass
+
+
 async def find_figure(seconds=15.0, adapter=None):
     from bleak import BleakScanner
     say("Scanning for the real figure (%ds)..." % seconds)
@@ -165,6 +230,9 @@ class Relay:
         self.fig_notes = 0
         self.last_app_write = 0.0
         self.tasks = []
+        self._agent_bus = None
+        self._agent_mgr = None
+        self._agent_path = "/org/muse/marioagent"
 
     # ------------------------------------------------------------ figure
     def _figure_disconnected(self, _client):
@@ -191,6 +259,55 @@ class Relay:
                 say("   !! forward to app failed (%s)" % exc)
         return handler
 
+    # ------------------------------------------------------- pairing agent
+    async def start_pairing_agent(self):
+        """Register our own BlueZ pairing agent (NoInputNoOutput,
+        auto-accept) and make it the default, so pairing on BOTH
+        links is silent Just Works -- exactly like the real figure.
+        Without this, the Pi's desktop Bluetooth agent claims a
+        display and pairing stalls on a code-confirmation prompt."""
+        if not _HAVE_DBUS_SERVICE:
+            say("!! dbus_next.service unavailable -- cannot register "
+                "the pairing agent; pairing prompts may appear.")
+            return
+        try:
+            from dbus_next.aio import MessageBus
+            from dbus_next import BusType
+            self._agent_bus = await MessageBus(
+                bus_type=BusType.SYSTEM).connect()
+            self._agent_bus.export(self._agent_path, _PairingAgent())
+            intro = await self._agent_bus.introspect("org.bluez",
+                                                     "/org/bluez")
+            proxy = self._agent_bus.get_proxy_object("org.bluez",
+                                                     "/org/bluez", intro)
+            self._agent_mgr = proxy.get_interface(
+                "org.bluez.AgentManager1")
+            await self._agent_mgr.call_register_agent(
+                self._agent_path, "NoInputNoOutput")
+            await self._agent_mgr.call_request_default_agent(
+                self._agent_path)
+            say("Pairing agent ready: the Pi now pairs like a "
+                "screenless gadget (no code prompts).")
+        except Exception as exc:
+            self._agent_mgr = None
+            say("!! could not register the pairing agent (%s) -- "
+                "pairing prompts may appear." % exc)
+
+    async def stop_pairing_agent(self):
+        try:
+            if self._agent_mgr is not None:
+                await self._agent_mgr.call_unregister_agent(
+                    self._agent_path)
+        except Exception:
+            pass
+        try:
+            if self._agent_bus is not None:
+                self._agent_bus.disconnect()
+        except Exception:
+            pass
+        self._agent_mgr = None
+        self._agent_bus = None
+
     async def connect_figure(self, device):
         from bleak import BleakClient
         say("Connecting to the real figure %s ..." % device.address)
@@ -206,8 +323,14 @@ class Relay:
         await self.figure.connect()
         say("Connected. Pairing (like the probe does)...")
         try:
-            await self.figure.pair()
+            await asyncio.wait_for(self.figure.pair(), timeout=30)
             say("Paired with the figure.")
+        except asyncio.TimeoutError:
+            say("!! pairing TIMED OUT after 30 s. If a code prompt is "
+                "sitting somewhere, pairing is stuck on it. A stale "
+                "half-bond can also cause this: on the Pi run "
+                "'bluetoothctl remove %s' and start the relay again."
+                % device.address)
         except Exception as exc:
             say("   (pairing call failed: %s -- continuing)" % exc)
         for char_uuid in CHANNELS:
@@ -342,6 +465,7 @@ class Relay:
                 await self.figure.disconnect()
         except Exception:
             pass
+        await self.stop_pairing_agent()
 
 
 async def wait_for_enter():
@@ -385,6 +509,7 @@ async def async_main():
                   figure_adapter=args.figure_adapter,
                   app_adapter=args.app_adapter)
     try:
+        await relay.start_pairing_agent()
         await relay.start_figure_side(device)
         await relay.start_app_side()
         relay.tasks.append(asyncio.ensure_future(relay.heartbeat()))
