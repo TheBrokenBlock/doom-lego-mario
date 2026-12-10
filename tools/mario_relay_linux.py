@@ -309,7 +309,21 @@ if _HAVE_DBUS_SERVICE:
 
 
 def adapter_address(adapter):
-    """The adapter's current public address from sysfs, or None."""
+    """The adapter's current public address, or None. Primary
+    source is `btmgmt info` (the management interface always
+    knows; the sysfs read returned nothing in the first v9 run),
+    with sysfs as a fallback."""
+    index = "".join(ch for ch in adapter if ch.isdigit()) or "0"
+    try:
+        out = subprocess.run(["btmgmt", "--index", index, "info"],
+                             capture_output=True, text=True,
+                             timeout=10).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "addr":
+                return parts[1].upper()
+    except Exception:
+        pass
     try:
         return Path(SYSFS_BLUETOOTH, adapter,
                     "address").read_text().strip().upper()
