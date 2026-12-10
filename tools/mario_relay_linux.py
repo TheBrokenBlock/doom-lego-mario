@@ -91,6 +91,43 @@ wearing the boot identity measured in the v4 hunt (name, mode byte
 original, untouched figure connection. The v4 hunt-and-clone path
 remains as a fallback if the figure drops its link on its own.
 
+v7/v8 (same night): v7's clone was verified on the air (advertise-
+ment check: LWP UUID + 00 43 02 block) and the app STILL never
+connected; the v7 run also caught the figure, mid-hang, sending a
+spontaneous battery-level update (75%) on the untouched link --
+alive, in update mode, and ignored. A passive adv_watch of a
+DIRECT update then showed the figure advertising in app mode and
+never re-appearing mid-update: the real transfer rides the
+original connection, with no re-advertising phase at all. That
+leaves one never-matched difference between the fake and the real
+figure: the ADDRESS the app is connected to. The app learned the
+figure's identity address (0C:4B:EE:D1:8D:51) from the hub's
+primary-MAC property; normal features demonstrably do not care
+which address serves them (the relay works for everything else),
+but the firmware flasher may insist on flashing THE device at
+THAT address. v9 adds --spoof-address: before anything connects,
+tools/set_adapter_address.sh sets the app-facing adapter's public
+address to the figure's identity (btmgmt, verified by readback;
+a Pi reboot restores the normal address). v8's forward-path
+accounting rides along: every hop is counted and any failed
+forward logs the exact packet, so loss is provable either way.
+
+v9 (same night): the v7 run's boot clone was verified byte-perfect
+on the air (Advertisement check line: LWP UUID + 00 43 02 block)
+and the app STILL never connected; and a passive watch of a DIRECT
+update showed the figure never re-advertising mid-update -- the
+transfer rides the original connection. The one identity the clone
+has never matched is the figure's ADDRESS: the real figure serves
+everything from its identity address 0C:4B:EE:D1:8D:51, which the
+app also learns from the hub's primary-MAC property, while the
+fake serves from the Pi's address. v9 adds --spoof-address: before
+starting, the app-facing adapter's public address is set to the
+figure's identity address (tools/set_adapter_address.sh, btmgmt;
+verified by sysfs readback; a Pi reboot restores the normal
+address). With one radio the figure-side link also originates
+from that address -- if the figure refuses it, the split-radio
+setup (--figure-adapter on a USB dongle) is the way.
+
 RUN ORDER:
   1. On the Linux machine, open a terminal in this folder.
   2. bash linux_setup.sh        (installs deps, sets adapter name)
@@ -106,6 +143,7 @@ the tunnel until a plain app session passes cleanly.
 import argparse
 import asyncio
 import inspect
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -130,6 +168,11 @@ MANUFACTURER_DATA = bytes([0x00, 0x43, 0x03, 0xFF, 0xFF, 0x00])
 # The same block as advertised in boot/update mode (measured in the
 # v4 hunt): byte 3 is a mode byte -- 03 = app mode, 02 = update mode.
 BOOT_MANUFACTURER_DATA = bytes([0x00, 0x43, 0x02, 0xFF, 0xFF, 0x00])
+# The figure's identity (primary MAC) address, measured from its
+# hub property and its boot-mode advertisement. The --spoof-address
+# option makes the app-facing adapter use it.
+FIGURE_IDENTITY_ADDRESS = "0C:4B:EE:D1:8D:51"
+SYSFS_BLUETOOTH = "/sys/class/bluetooth"
 
 # What the fake currently advertises as its manufacturer block. The
 # advertisement patch reads this at server-start time; the bootloader
@@ -263,6 +306,51 @@ if _HAVE_DBUS_SERVICE:
         @_dbus_method()
         def Cancel(self):
             pass
+
+
+def adapter_address(adapter):
+    """The adapter's current public address from sysfs, or None."""
+    try:
+        return Path(SYSFS_BLUETOOTH, adapter,
+                    "address").read_text().strip().upper()
+    except Exception:
+        return None
+
+
+def apply_address_spoof(app_adapter, target, script=None):
+    """Set the app-facing adapter's Bluetooth address to the
+    figure's identity address, via tools/set_adapter_address.sh.
+    Returns True only when the address verifiably changed. Runs
+    before any BLE work starts (the helper restarts bluetoothd)."""
+    adapter = app_adapter or "hci0"
+    target = target.upper()
+    before = adapter_address(adapter)
+    say("Address spoof: %s is currently %s; setting it to the "
+        "figure's identity address %s ..."
+        % (adapter, before or "?", target))
+    if script is None:
+        script = Path(__file__).resolve().parent \
+            / "set_adapter_address.sh"
+    try:
+        proc = subprocess.run(["bash", str(script), adapter, target],
+                              capture_output=True, text=True,
+                              timeout=90)
+        for line in (proc.stdout + proc.stderr).splitlines():
+            say("   " + line)
+    except Exception as exc:
+        say("!! address spoof helper failed to run: %s" % exc)
+        return False
+    after = adapter_address(adapter)
+    if after == target:
+        say("Address spoof ACTIVE: the app will meet the fake at "
+            "%s, the figure's own address." % target)
+        say("The adapter keeps that address until the Pi reboots "
+            "(a reboot restores its normal address, %s)."
+            % (before or "unknown"))
+        return True
+    say("!! address spoof FAILED: %s is still %s."
+        % (adapter, after or "?"))
+    return False
 
 
 async def find_figure(seconds=15.0, adapter=None):
@@ -885,6 +973,18 @@ async def async_main():
                         help="adapter for the fake figure the app "
                              "connects to, e.g. hci0 (default: system "
                              "default)")
+    parser.add_argument("--spoof-address", nargs="?",
+                        const=FIGURE_IDENTITY_ADDRESS, default=None,
+                        metavar="ADDR",
+                        help="before starting, set the app-side "
+                             "adapter's Bluetooth address to the "
+                             "figure's identity address (a bare "
+                             "--spoof-address uses %s). The app's "
+                             "firmware-update flow appears to key on "
+                             "that address; normal app features do "
+                             "not. Restarts the bluetooth service; "
+                             "a Pi reboot restores the normal address."
+                             % FIGURE_IDENTITY_ADDRESS)
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
@@ -900,6 +1000,23 @@ async def async_main():
             % (args.figure_adapter or "default",
                args.app_adapter or "default"))
     say("=" * 70)
+
+    if args.spoof_address:
+        if not apply_address_spoof(args.app_adapter,
+                                   args.spoof_address):
+            say("Aborting: --spoof-address was requested but the "
+                "address did not change, so this run would not be "
+                "the experiment you asked for.")
+            LOG.close()
+            return 1
+        if (args.figure_adapter or "hci0") \
+                == (args.app_adapter or "hci0"):
+            say("NOTE: one adapter is doing both jobs, so the link "
+                "TO the figure also originates from the figure's "
+                "own address now. If the figure refuses that "
+                "connection, the log will show it -- the cure is a "
+                "second radio (a USB Bluetooth dongle) for the "
+                "figure side via --figure-adapter.")
 
     device = await find_figure(adapter=args.figure_adapter)
     if device is None:
